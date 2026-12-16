@@ -92,5 +92,26 @@ def orders_today():
 
 
 def start_of_day_equity(current):
-    run("INSERT OR IGNORE INTO day_equity(day,equity) VALUES(?,?)", (_now()[:10], current))
-    return run("SELECT equity FROM day_equity WHERE day=?", (_now()[:10],))[0][0]["equity"]
+    now = datetime.fromisoformat(_now())
+    day = now.date().isoformat()
+
+    # Preserve an existing baseline, including after a restart.
+    existing = run("SELECT equity FROM day_equity WHERE day=?", (day,))[0]
+    if existing:
+        return existing[0]["equity"]
+
+    # Never invent a daily starting balance after the initialization window.
+    seconds_since_midnight = now.hour * 3600 + now.minute * 60 + now.second
+    if seconds_since_midnight > 300:
+        raise RuntimeError(
+            "Daily equity baseline is missing after the first 5 minutes UTC. "
+            "Trading is disabled for today."
+        )
+
+    run(
+        "INSERT OR IGNORE INTO day_equity(day,equity) VALUES(?,?)",
+        (day, current),
+    )
+
+    # Read again in case another process initialized it concurrently.
+    return run("SELECT equity FROM day_equity WHERE day=?", (day,))[0][0]["equity"]

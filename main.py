@@ -7,6 +7,7 @@ from telegram_bot.bot import build_app
 
 
 def main():
+    config.validate()
     config.LOG_PATH.parent.mkdir(exist_ok=True)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",

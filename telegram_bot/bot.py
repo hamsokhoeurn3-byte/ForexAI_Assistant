@@ -2,10 +2,18 @@
 import asyncio
 import datetime as dt
 import logging
+import secrets
 import time
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 import config
 from ai import gemini
@@ -30,7 +38,12 @@ HELP = """/signal EUR/USD [scalp|swing] - current signal
 /account - demo account and bot trades
 /stop - turn auto trading off
 /closeall - close all bot demo trades
-/status - bot status"""
+/status - bot status
+/persona jarvis|ultron - switch AI assistant style
+
+You can also send a normal text message to ask Jarvis/Ultron about pairs, news, or your demo account."""
+
+CHAT_COOLDOWN_SECONDS = 5
 
 
 def is_owner(update):
@@ -158,33 +171,93 @@ async def close(update, context):
 @owner_only
 async def trade(update, context):
     pair, mode = parse(context.args)
-    s = await asyncio.to_thread(build_signal, pair, mode)
-    if s["direction"] == "WAIT":
+    signal = await asyncio.to_thread(build_signal, pair, mode)
+
+    if signal["direction"] == "WAIT":
         await reply(update, "No setup right now, so nothing to trade.")
         return
-    context.user_data["pending"] = (time.time(), s)
-    buttons = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Place demo order", callback_data="yes"),
-                                     InlineKeyboardButton("Cancel", callback_data="no")]])
-    await update.message.reply_text(signal_text(s), reply_markup=buttons)
+
+    pending = context.user_data.setdefault("pending_trades", {})
+    now = time.monotonic()
+    for old_token, item in list(pending.items()):
+        if now - item["created_at"] > 120:
+            pending.pop(old_token, None)
+
+    token = secrets.token_urlsafe(9)
+    buttons = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Place demo order", callback_data=f"trade:confirm:{token}"),
+        InlineKeyboardButton("Cancel", callback_data=f"trade:cancel:{token}"),
+    ]])
+
+    sent = await update.effective_message.reply_text(
+        signal_text(signal), reply_markup=buttons
+    )
+    pending[token] = {
+        "created_at": time.monotonic(),
+        "signal": signal,
+        "chat_id": sent.chat_id,
+        "message_id": sent.message_id,
+    }
 
 
 async def confirm(update, context):
     query = update.callback_query
-    await query.answer()
+
     if not is_owner(update):
+        await query.answer("Not authorised.", show_alert=True)
         return
-    pending = context.user_data.pop("pending", None)
-    await query.edit_message_reply_markup(None)
-    if query.data != "yes":
-        await reply(update, "Cancelled.")
-    elif not pending or time.time() - pending[0] > 120:
-        await reply(update, "That request expired. Send /trade again.")
+
+    await query.answer()
+    parts = (query.data or "").split(":")
+    if len(parts) != 3:
+        return
+
+    kind, action, token = parts
+    if kind == "trade":
+        pending_map = context.user_data.setdefault("pending_trades", {})
+    elif kind == "closeall":
+        pending_map = context.user_data.setdefault("pending_closeall", {})
     else:
-        try:
-            await reply(update, await asyncio.to_thread(broker.place_order, pending[1]))
-        except Exception as exc:
-            log.exception("Order failed")
-            await reply(update, f"No order: {exc}")
+        return
+
+    if action not in ("confirm", "cancel"):
+        return
+
+    item = pending_map.get(token)
+    if (
+        not item
+        or not query.message
+        or item["chat_id"] != query.message.chat_id
+        or item["message_id"] != query.message.message_id
+    ):
+        await query.edit_message_reply_markup(None)
+        await reply(update, "This confirmation is invalid or already used.")
+        return
+
+    expiry = 120 if kind == "trade" else 30
+    if time.monotonic() - item["created_at"] > expiry:
+        pending_map.pop(token, None)
+        await query.edit_message_reply_markup(None)
+        await reply(update, "That request expired. Please try again.")
+        return
+
+    # Consume the token before taking any action.
+    pending_map.pop(token, None)
+    await query.edit_message_reply_markup(None)
+
+    if action == "cancel":
+        await reply(update, "Cancelled. No action was taken.")
+        return
+
+    try:
+        if kind == "trade":
+            result = await asyncio.to_thread(broker.place_order, item["signal"])
+        else:
+            result = await asyncio.to_thread(broker.close_all)
+        await reply(update, result)
+    except Exception:
+        log.exception("Confirmation action failed")
+        await reply(update, "Action failed. Check the bot logs and MT5 terminal.")
 
 
 @owner_only
@@ -206,13 +279,29 @@ async def autotrade(update, context):
 async def stop(update, context):
     context.bot_data["autotrade"] = False
     context.user_data.pop("pending", None)
-    await reply(update, "Auto trading is OFF. Open trades keep their stop loss; /closeall closes them.")
+    context.user_data.pop("pending_trades", None)
+    context.user_data.pop("pending_closeall", None)
+    await reply(update, "Auto trading is OFF. Pending confirmations cleared. Existing trades are unchanged.")
 
 
 @owner_only
 async def closeall(update, context):
     context.bot_data["autotrade"] = False
-    await reply(update, await asyncio.to_thread(broker.close_all))
+    pending = context.user_data.setdefault("pending_closeall", {})
+    token = secrets.token_urlsafe(9)
+    buttons = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Confirm close all", callback_data=f"closeall:confirm:{token}"),
+        InlineKeyboardButton("Cancel", callback_data=f"closeall:cancel:{token}"),
+    ]])
+    sent = await update.effective_message.reply_text(
+        "Confirm closing all open bot trades? This cannot be undone.",
+        reply_markup=buttons,
+    )
+    pending[token] = {
+        "created_at": time.monotonic(),
+        "chat_id": sent.chat_id,
+        "message_id": sent.message_id,
+    }
 
 
 @owner_only
@@ -222,11 +311,100 @@ async def account(update, context):
 
 @owner_only
 async def status(update, context):
+    persona = context.user_data.get("persona", "jarvis")
     await reply(update, f"Data: {config.DATA_SOURCE}\nPairs: {', '.join(config.PAIRS)}\n"
                         f"Styles: {', '.join(config.MODES)}\nGemini key set: {bool(config.GEMINI_API_KEY)}\n"
+                        f"Assistant persona: {persona}\n"
                         f"Auto alerts: {config.AUTO_ALERTS} (every {config.SCAN_MINUTES} min)\n"
                         f"Auto demo trading: {bool(context.bot_data.get('autotrade'))}\n"
                         f"Signals today: {db.signals_today()}")
+
+
+def _detect_pair(text):
+    upper = (text or "").upper()
+    compact = upper.replace("/", "").replace("-", "").replace(" ", "")
+    for pair in config.PAIRS:
+        if pair in upper or pair.replace("/", "") in compact:
+            return pair
+    if "GOLD" in upper and "XAU/USD" in config.PAIRS:
+        return "XAU/USD"
+    return None
+
+
+def _build_assistant_context(question, autotrade_on=False):
+    count, wins, total = db.paper_stats()
+    lines = [
+        f"Data source: {config.DATA_SOURCE}",
+        f"Auto demo trading: {'ON' if autotrade_on else 'OFF'}",
+        f"Signals today: {db.signals_today()} | Paper closed: {count}, wins: {wins}, total: {total:+.2f}R",
+    ]
+    lower = (question or "").lower()
+    if any(word in lower for word in ("account", "balance", "equity", "position", "trade", "demo", "margin")):
+        try:
+            lines.append(broker.account_report())
+        except Exception as exc:
+            lines.append(f"Account unavailable: {exc}")
+
+    pair = _detect_pair(question)
+    if pair:
+        for mode in config.MODES:
+            try:
+                lines.append(signal_text(build_signal(pair, mode)))
+            except Exception as exc:
+                lines.append(f"{pair} {mode} signal unavailable: {exc}")
+        try:
+            events = news.events_for(pair, hours_ahead=24)
+            if events:
+                lines.append("Upcoming events (24h UTC): " + "; ".join(
+                    f"{e['time']:%H:%M} {e['currency']} {e['title']}" for e in events[:4]
+                ))
+        except news.NewsError as exc:
+            lines.append(f"Calendar unavailable: {exc}")
+        try:
+            headlines = news.headlines(pair)
+            if headlines:
+                lines.append("Headlines: " + " | ".join(item["title"] for item in headlines[:3]))
+        except news.NewsError as exc:
+            lines.append(f"Headlines unavailable: {exc}")
+    return "\n".join(lines)
+
+
+@owner_only
+async def persona_command(update, context):
+    if not context.args:
+        current = context.user_data.get("persona", "jarvis")
+        await reply(update, f"Current persona: {current}\nUsage: /persona jarvis or /persona ultron")
+        return
+    chosen = gemini.normalize_persona(context.args[0])
+    context.user_data["persona"] = chosen
+    await reply(update, f"Assistant switched to {chosen.upper()}.")
+
+
+@owner_only
+async def chat(update, context):
+    text = (update.effective_message.text or "").strip()
+    if not text:
+        return
+    now = time.monotonic()
+    last = context.user_data.get("last_chat_at", 0.0)
+    if now - last < CHAT_COOLDOWN_SECONDS:
+        wait = max(1, int(CHAT_COOLDOWN_SECONDS - (now - last) + 0.99))
+        await reply(update, f"Please wait {wait}s before sending another question (free-tier guard).")
+        return
+    context.user_data["last_chat_at"] = now
+
+    persona = context.user_data.get("persona", "jarvis")
+    lower = text.lower()
+    for name in gemini.PERSONAS:
+        if lower.startswith((f"{name} ", f"{name},", f"{name}:", f"hey {name}")):
+            persona = name
+            break
+
+    summary = await asyncio.to_thread(
+        _build_assistant_context, text, bool(context.bot_data.get("autotrade"))
+    )
+    answer = await asyncio.to_thread(gemini.assistant_reply, text, persona, summary)
+    await reply(update, answer)
 
 
 def market_open(now=None):
@@ -284,8 +462,8 @@ async def daily_report(context: ContextTypes.DEFAULT_TYPE):
 async def post_init(app):
     await app.bot.set_my_commands([BotCommand(c, d) for c, d in (
         ("signal", "Current signal"), ("analyze", "Analysis with Gemini"), ("news", "News and events"),
-        ("positions", "Paper trades"), ("status", "Bot status"), ("stop", "Stop auto trading"),
-        ("help", "All commands"))])
+        ("positions", "Paper trades"), ("persona", "Switch Jarvis/Ultron"),
+        ("status", "Bot status"), ("stop", "Stop auto trading"), ("help", "All commands"))])
 
 
 def build_app():
@@ -294,9 +472,11 @@ def build_app():
                           ("analyze", analyze), ("news", news_command), ("backtest", backtest_command),
                           ("paper", paper_command), ("positions", positions), ("close", close),
                           ("trade", trade), ("autotrade", autotrade), ("account", account),
-                          ("stop", stop), ("closeall", closeall), ("status", status)):
+                          ("stop", stop), ("closeall", closeall), ("status", status),
+                          ("persona", persona_command)):
         app.add_handler(CommandHandler(name, handler))
     app.add_handler(CallbackQueryHandler(confirm))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
     if config.TELEGRAM_USER_ID:
         if config.AUTO_ALERTS:
             app.job_queue.run_repeating(scan, interval=config.SCAN_MINUTES * 60, first=15,
