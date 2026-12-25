@@ -15,3 +15,9 @@ logs/*.lock
 
 .DS_Store
 Thumbs.db
+
+# Backup / pre-fix snapshot files
+*.backup
+*.pre_*_fix
+*.pre_order_check
+*.pre_confirmation_restore
