@@ -15,6 +15,7 @@ The Forex AI Trading Assistant is a Python application that brings several tradi
 - **Market data:** gets price candles and market information from MetaTrader 5 (MT5), or from Twelve Data when configured.
 - **Signal engine:** calculates technical indicators and applies the project's strategy rules to closed candles.
 - **Gemini commentary:** optionally asks Google's Gemini model to explain or comment on an analysis. Gemini commentary is supplementary; it does not choose or authorize trades.
+- **Global news context:** caches deduplicated RSS headlines, requests cautious structured Gemini interpretations when configured, and applies a small quality penalty for fresh, high-confidence opposing coverage. Calendar blackout and broker checks remain separate gates.
 - **News and economic-event checks:** checks the project's configured news/economic-event sources and can block a trade around high-impact events.
 - **Backtesting:** applies the strategy to historical candles to show how its rules would have behaved in the selected historical period.
 - **Paper trading:** records simulated trades without sending orders to a broker.
@@ -173,16 +174,33 @@ AUTO_ALERTS=true
 SCAN_MINUTES=5
 DAILY_REPORT_HOUR_UTC=13
 
+TELEGRAM_GROUP_CHAT_ID=0
+GROUP_SIGNAL_NOTIFICATIONS=false
+SIGNAL_QUALITY_ENABLED=true
+MIN_SIGNAL_QUALITY_SCORE=70
+SIGNAL_EXPIRY_MINUTES=15
+NEWS_POST_EVENT_BLACKOUT_MINUTES=15
+
 ALLOW_DEMO_TRADING=false
-RISK_PERCENT=0.5
-MAX_OPEN_TRADES=2
-MAX_TRADES_PER_DAY=5
-MAX_DAILY_LOSS_PERCENT=2
+RISK_PERCENT=0.25
+SIZING_EQUITY_CAP=100
+MAX_OPEN_TRADES=1
+MAX_TRADES_PER_DAY=2
+MAX_DAILY_LOSS_PERCENT=1
+DAILY_PROFIT_TARGET_PERCENT=0.5
+DAILY_PROFIT_LOCK_ENABLED=true
+TRADING_TIMEZONE=Asia/Phnom_Penh
 MAX_SPREAD_FRACTION_OF_STOP=0.15
 NEWS_BLACKOUT_MINUTES=30
 ```
 
+Order size uses the lower of MT5 account equity and `SIZING_EQUITY_CAP` (in the account currency). With these settings, the risk cap is 0.25% of at most 100 account-currency units per trade, with one bot-managed position open at a time. If the broker's minimum lot exceeds the risk cap, the order is rejected.
+
 This is an example only. Keep your actual credentials private. Do not replace working values in your `.env` without understanding their purpose.
+
+Group signal cards remain disabled until `TELEGRAM_GROUP_CHAT_ID` is set and `GROUP_SIGNAL_NOTIFICATIONS=true`. The configured `TELEGRAM_USER_ID` alone can approve or reject a group card. The deterministic 0–100 quality score is a filter, not a probability of winning. It combines six capped components: trend (25), momentum (20), market structure (15), volatility (15), spread (15), and news (10). RSI and MACD share one momentum cap to avoid assigning them separate full weights.
+
+To configure group cards, add the bot to the intended group with permission to send messages, send `/groupid` in that group as the configured owner, put the returned chat ID in `TELEGRAM_GROUP_CHAT_ID`, and set `GROUP_SIGNAL_NOTIFICATIONS=true`. Keep the group feature disabled until this is configured. Group cards require the MT5 demo connection so live spread and execution checks can be evaluated.
 
 **Safe initial settings:**
 - Leave `ALLOW_DEMO_TRADING=false` until signals, Telegram, data and paper trading have been checked.
@@ -279,9 +297,11 @@ The commands below describe the intended command set. The exact arguments and av
 | `/signal EUR/USD scalp` | Request a signal for a pair and style |
 | `/analyze EUR/USD` | Request analysis for both styles, with Gemini commentary when configured |
 | `/news XAU/USD` | Request available news and economic-event context |
+| `/market` | Show global headline coverage, source health, calendar events, and configured instrument summaries |
 | `/backtest EUR/USD swing` | Run a historical strategy simulation |
 | `/paper EUR/USD scalp` | Open a simulated paper trade |
 | `/positions` | View paper positions |
+| `/history [limit]` | View persisted bot-managed MT5 orders and available close results |
 | `/close 1` | Close the specified paper position, if supported |
 | `/trade EUR/USD scalp` | Request a demo trade; requires the bot's confirmation and safety checks |
 | `/autotrade on` | Explicitly enable automatic demo trading, if allowed by configuration |
@@ -289,6 +309,8 @@ The commands below describe the intended command set. The exact arguments and av
 | `/stop` | Stop automatic trading activity and clear pending confirmations |
 | `/closeall` | Request closure of bot-managed positions; confirmation may be required |
 | `/status` | View current bot settings/status |
+| `/daily` | View daily equity limits, bot P/L, and lock/close status |
+| `/sessions` | View Cambodia time, active centres, pair preferences, and signal-window status |
 
 Send commands to the bot in a private Telegram chat. If the bot does not respond, check that `run_windows.bat`/`py main.py` is still running and inspect the terminal output.
 
@@ -298,7 +320,13 @@ When automatic alerts are enabled, the application scans according to `SCAN_MINU
 
 The daily report is scheduled using `DAILY_REPORT_HOUR_UTC`. For example, `13` means 13:00 UTC, which is 20:00 in Cambodia (UTC+7), provided the application is running at that time.
 
+The session manager uses Sydney, Tokyo, London, and New York local time zones, including their DST rules. EUR/USD, GBP/USD, and XAU/USD prefer London/New York; USD/JPY prefers Tokyo/London. These are signal monitoring windows, not trade permission. Order previews and sends still require MT5 `order_check`, valid spread and price, news checks, risk sizing, and user approval. The installed MetaTrader5 Python package may not expose `symbol_info_session_trade`; when so, the bot reports broker hours as unverified in session telemetry and requires MT5 `order_check` to accept each proposed request.
+
+Session windows use Sydney 07:00–16:00, Tokyo 09:00–18:00, London 08:00–17:00, and New York 08:00–17:00 in each centre's local time. The London/New York overlap is shown when both windows are active.
+
 If the computer is asleep or the application is stopped, scheduled scans and reports will not run during that time.
+
+Daily protection checks on every scan and before a demo order is approved or sent. Bot-only realized plus floating P/L reaching `DAILY_PROFIT_TARGET_PERCENT` locks new orders and attempts to close bot-managed positions. The target amount is calculated from beginning-of-day account equity. Account equity reaching `MAX_DAILY_LOSS_PERCENT` below the day's starting equity also locks orders and attempts to close bot-managed positions. The lock is stored in SQLite and stays active for that trading day; failed closes remain locked and are retried by later scans. `TRADING_TIMEZONE` sets the daily reset boundary. Use `/daily` to inspect current values. The monitor requires the bot and MT5 terminal to be running.
 
 ## 10. Paper trading, demo trading and live trading
 
@@ -359,10 +387,11 @@ Safeguards reduce certain risks; they do not eliminate market, software, connect
 
 ### Run the test suite
 
-From the project folder:
+Install test dependencies once, then run from the project folder:
 
 ```powershell
-py -m pytest -v
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -v
 ```
 
 ### Check Python compilation
@@ -380,6 +409,7 @@ py -c "import config; config.validate(); print('Configuration validation passed.
 A passing test suite confirms that the tested code paths behave as expected under the test conditions. Many unit tests use mocks/fakes; they do not prove that MT5, Telegram, Gemini, a news provider, or a broker will work in every real environment.
 
 Backtest results are historical simulations, not forecasts or guarantees.
+Use `/qualitytest EUR/USD scalp` in Telegram for an exploratory baseline-versus-score-filter comparison across chronological validation windows. It uses typical-spread assumptions and treats historical news as clear; it cannot establish profitability.
 
 ## 13. Alternative market data: Twelve Data
 

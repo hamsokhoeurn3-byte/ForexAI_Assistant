@@ -35,12 +35,21 @@ def calendar():
         response = requests.get(CALENDAR_URL, timeout=20)
         response.raise_for_status()
         events = [{"title": e["title"], "currency": e["country"],
-                   "time": datetime.fromisoformat(e["date"]).astimezone(timezone.utc)}
+                   "time": _utc_datetime(e["date"]), "actual": e.get("actual"),
+                   "forecast": e.get("forecast"), "previous": e.get("previous"),
+                   "impact": e.get("impact"), "source": "Forex Factory calendar"}
                   for e in response.json() if e.get("impact") == "High"]
     except (requests.RequestException, ValueError, KeyError) as exc:
         raise NewsError(f"Economic calendar unavailable: {type(exc).__name__}") from exc
     _calendar.update(at=time.monotonic(), events=events)
     return events
+
+
+def _utc_datetime(value):
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(timezone.utc)
 
 
 def events_for(pair, hours_ahead=24, events=None, now=None):
@@ -51,11 +60,13 @@ def events_for(pair, hours_ahead=24, events=None, now=None):
             and now - timedelta(hours=1) <= e["time"] <= now + timedelta(hours=hours_ahead)]
 
 
-def blackout(pair, minutes, events=None, now=None):
-    """Return the high-impact event that is too close to 'now', or None."""
+def blackout(pair, minutes, events=None, now=None, post_minutes=None):
+    """Return matching high-impact event inside pre/post release blackout."""
     now = now or datetime.now(timezone.utc)
-    window = timedelta(minutes=minutes)
+    post_window = timedelta(minutes=minutes if post_minutes is None else post_minutes)
+    pre_window = timedelta(minutes=minutes)
     for event in events_for(pair, events=events, now=now):
-        if abs(event["time"] - now) <= window:
+        delta = event["time"] - now
+        if -post_window <= delta <= pre_window:
             return event
     return None

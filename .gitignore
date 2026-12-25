@@ -11,6 +11,7 @@ __pycache__/
 data/*.db
 data/*.db-*
 logs/*.log*
+logs/*.lock
 
 .DS_Store
 Thumbs.db

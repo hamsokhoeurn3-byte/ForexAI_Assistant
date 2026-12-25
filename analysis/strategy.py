@@ -49,6 +49,14 @@ def evaluate(entry_df, trend_df, mode):
     return out
 
 
+def _apply_targets(signal, direction, reward_risk):
+    if direction != "WAIT":
+        sign = 1 if direction == "BUY" else -1
+        signal["stop_loss"] = signal["close"] - sign * signal["stop_distance"]
+        signal["take_profit"] = signal["close"] + sign * signal["stop_distance"] * reward_risk
+    return signal
+
+
 def build_signal(pair, mode_name):
     mode = MODES[mode_name]
     table = evaluate(get_candles(pair, mode.entry_tf), get_candles(pair, mode.trend_tf), mode)
@@ -66,8 +74,16 @@ def build_signal(pair, mode_name):
                 "bb_upper", "bb_lower", "support", "resistance"):
         signal[key] = float(row[key])
     signal["stop_distance"] = mode.stop_atr * signal["atr"]
-    if direction != "WAIT":
-        sign = 1 if direction == "BUY" else -1
-        signal["stop_loss"] = signal["close"] - sign * signal["stop_distance"]
-        signal["take_profit"] = signal["close"] + sign * signal["stop_distance"] * mode.reward_risk
-    return signal
+    return _apply_targets(signal, direction, mode.reward_risk)
+
+
+def build_manual_signal(pair, direction, mode_name="scalp"):
+    """Build a manual BUY/SELL setup using live ATR stop distance and targets."""
+    side = (direction or "").strip().upper()
+    if side not in ("BUY", "SELL"):
+        raise ValueError("Direction must be BUY or SELL.")
+    signal = build_signal(pair, mode_name)
+    signal["direction"] = side
+    signal["trigger"] = False
+    signal["manual"] = True
+    return _apply_targets(signal, side, MODES[mode_name].reward_risk)

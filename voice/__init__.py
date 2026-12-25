@@ -1,0 +1,1 @@
+"""Voice assistant package for ForexAI_Assistant (Javis desktop)."""
